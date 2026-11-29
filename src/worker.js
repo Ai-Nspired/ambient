@@ -1711,6 +1711,16 @@ __name(handleSandbox, "handleSandbox");
  * parts array the image tests need, and only image parts are carried.
  */
 async function handleDecisions(request, env) {
+  // The bench spends this account's credits, so it is the operator's alone. A page
+  // that merely exists on the internet is not permission, and a key the page holds
+  // on the server is the same as no key at all: it travels with the request.
+  const configured = env?.OPERATOR_KEY ? String(env.OPERATOR_KEY) : "";
+  if (!configured) {
+    return json({ error: { code: "operator_key_unset", message: "Set OPERATOR_KEY before the bench can spend a call." } }, 403);
+  }
+  if (!timingSafe(request.headers.get("x-operator-key") || "", configured)) {
+    return json({ error: { code: "operator_key_required", message: "Send the operator key in x-operator-key." } }, 403);
+  }
   const origin = request.headers.get("origin");
   if (origin) {
     // A page on another site does not get to spend this account's credits by
@@ -1832,6 +1842,165 @@ async function handleDecisionModels() {
   return response;
 }
 __name(handleDecisionModels, "handleDecisionModels");
+
+// ---- GitHub workflow runs ---------------------------------------------------
+// A workflow says what it did and this keeps it, so a run is a record instead of
+// a tab someone has to remember. Two senders are accepted: GitHub's own
+// workflow_run webhook (signed with GITHUB_HOOK_SECRET), and a workflow step that
+// posts the same fields with `authorization: Bearer $RUNS_TOKEN`. With neither
+// secret configured the route refuses to write: an open log is a spam target.
+var RUN_PREFIX = "run:";
+var RUN_KEEP = 200;
+
+function timingSafe(a, b) {
+  var left = String(a || "");
+  var right = String(b || "");
+  if (!left.length || left.length !== right.length) return false;
+  var diff = 0;
+  for (var i = 0; i < left.length; i += 1) diff |= left.charCodeAt(i) ^ right.charCodeAt(i);
+  return diff === 0;
+}
+__name(timingSafe, "timingSafe");
+
+async function hmacHex(secret, body) {
+  var key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  var mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(body));
+  return Array.from(new Uint8Array(mac)).map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+__name(hmacHex, "hmacHex");
+
+function pickRun(payload) {
+  if (payload && payload.workflow_run && typeof payload.workflow_run === "object") return payload.workflow_run;
+  if (payload && payload.run && typeof payload.run === "object") return payload.run;
+  return payload || {};
+}
+__name(pickRun, "pickRun");
+
+// One shape for both senders: a webhook carries `workflow_run`, a workflow step
+// can post the flat fields. Absent fields stay absent rather than being guessed.
+function runRecord(payload) {
+  var p = payload && typeof payload === "object" ? payload : {};
+  var run = pickRun(p);
+  var repo = String((p.repository && p.repository.full_name) || p.repo || "").trim().slice(0, 120);
+  var id = String(run.id ?? p.run_id ?? p.id ?? "").trim().slice(0, 40);
+  var started = String(run.run_started_at || p.started_at || "").slice(0, 32);
+  var at = String(run.updated_at || p.finished_at || p.at || started || new Date().toISOString()).slice(0, 32);
+  var record = {
+    id: repo && id ? repo + "#" + id : "",
+    at: at,
+    repo: repo,
+    workflow: String(run.name || p.workflow || p.name || "workflow").slice(0, 120),
+    run_id: id,
+    run_number: run.run_number ?? p.run_number ?? null,
+    attempt: run.run_attempt ?? p.attempt ?? null,
+    event: String(run.event || p.event || "").slice(0, 40) || null,
+    branch: String(run.head_branch || p.branch || "").slice(0, 120) || null,
+    sha: String(run.head_sha || p.sha || "").slice(0, 64) || null,
+    actor: String((run.actor && run.actor.login) || p.actor || "").slice(0, 80) || null,
+    status: String(run.status || p.status || "").slice(0, 40) || null,
+    conclusion: String(run.conclusion || p.conclusion || "").slice(0, 40) || null,
+    url: String(run.html_url || p.url || "").slice(0, 300) || null,
+    started_at: started || null
+  };
+  var from = Date.parse(record.started_at || "");
+  var to = Date.parse(at || "");
+  record.duration_s = Number.isFinite(from) && Number.isFinite(to) && to >= from ? Math.round((to - from) / 1000) : null;
+  return record;
+}
+__name(runRecord, "runRecord");
+
+function runKey(record) {
+  // Timestamp first, so a lexicographic list is a chronological one and the
+  // pruning below can drop the oldest without reading a single value.
+  return (RUN_PREFIX + record.at + ":" + record.repo + "#" + record.run_id).replace(/[^A-Za-z0-9._:@#-]/g, "_").slice(0, 200);
+}
+__name(runKey, "runKey");
+
+async function handleGithubRun(request, env) {
+  if (!env?.PREFS?.put) return json({ error: { code: "memory_unbound", message: "The store that keeps runs is not bound." } }, 503);
+  var raw;
+  try {
+    raw = await request.text();
+  } catch {
+    return json({ error: { code: "body_unreadable", message: "The body could not be read." } }, 400);
+  }
+  if (!raw) return json({ error: { code: "body_required", message: "Send one run: a workflow_run payload, or { repo, run_id, status, conclusion }." } }, 400);
+  if (raw.length > 262144) return json({ error: { code: "body_too_large", message: "One run per request, under 256kb." } }, 413);
+
+  var secret = env?.GITHUB_HOOK_SECRET ? String(env.GITHUB_HOOK_SECRET) : "";
+  var token = env?.RUNS_TOKEN ? String(env.RUNS_TOKEN) : "";
+  if (!secret && !token) {
+    return json({ error: { code: "hook_unconfigured", message: "Set GITHUB_HOOK_SECRET for a signed webhook, or RUNS_TOKEN for a workflow step." } }, 503);
+  }
+  var allowed = false;
+  if (secret) {
+    var sent = request.headers.get("x-hub-signature-256") || "";
+    if (sent) allowed = timingSafe(sent, "sha256=" + await hmacHex(secret, raw));
+  }
+  if (!allowed && token) {
+    var auth = request.headers.get("authorization") || "";
+    var bearer = auth.slice(0, 7).toLowerCase() === "bearer " ? auth.slice(7).trim() : "";
+    allowed = timingSafe(bearer, token) || timingSafe(request.headers.get("x-runs-token") || "", token);
+  }
+  if (!allowed) {
+    return json({ error: { code: "unauthorized", message: "Sign the body with GITHUB_HOOK_SECRET, or send the RUNS_TOKEN as a bearer." } }, 401);
+  }
+
+  var payload;
+  try {
+    payload = JSON.parse(raw);
+  } catch {
+    return json({ error: { code: "invalid_json", message: "The run must be JSON." } }, 400);
+  }
+  var record = runRecord(payload);
+  if (!record.repo || !record.run_id) {
+    return json({ error: { code: "run_required", message: "Send repo and run_id, or a GitHub workflow_run payload carrying both." } }, 400);
+  }
+
+  try {
+    await env.PREFS.put(runKey(record), JSON.stringify(record));
+  } catch (err) {
+    return json({ error: { code: "run_unwritable", message: String((err && err.message) || err).slice(0, 200) } }, 503);
+  }
+  var listed = await env.PREFS.list({ prefix: RUN_PREFIX, limit: 1000 }).catch(() => null);
+  var keys = (listed && listed.keys) || [];
+  if (keys.length > RUN_KEEP) {
+    await Promise.all(keys.slice(0, keys.length - RUN_KEEP).map((entry) => env.PREFS.delete(entry.name).catch(() => null)));
+  }
+  return json({ ok: true, run: record });
+}
+__name(handleGithubRun, "handleGithubRun");
+
+async function handleGithubRuns(request, url, env) {
+  if (!env?.PREFS?.list) return json({ error: { code: "memory_unbound", message: "The store that keeps runs is not bound." } }, 503);
+  // The log names private repositories and commit shas, so reading it is not
+  // public: it takes the same token the workflow writes with. A page that wants
+  // to show runs should read it server-side and not hand this token out.
+  var token = env?.RUNS_TOKEN ? String(env.RUNS_TOKEN) : "";
+  if (!token) {
+    return json({ error: { code: "read_unconfigured", message: "Set RUNS_TOKEN to read the run log." } }, 503);
+  }
+  var auth = request.headers.get("authorization") || "";
+  var bearer = auth.slice(0, 7).toLowerCase() === "bearer " ? auth.slice(7).trim() : "";
+  if (!timingSafe(bearer, token) && !timingSafe(request.headers.get("x-runs-token") || "", token)) {
+    return json({ error: { code: "unauthorized", message: "Send RUNS_TOKEN as a bearer to read the run log." } }, 401);
+  }
+  var limit = Math.max(1, Math.min(100, Number(url.searchParams.get("limit")) || 20));
+  var listed = await env.PREFS.list({ prefix: RUN_PREFIX, limit: 1000 }).catch(() => null);
+  var keys = ((listed && listed.keys) || []).slice(-limit).reverse();
+  var values = await Promise.all(keys.map((entry) => env.PREFS.get(entry.name).catch(() => null)));
+  var runs = values.filter(Boolean).map((value) => {
+    try {
+      return JSON.parse(value);
+    } catch {
+      return null;
+    }
+  }).filter(Boolean);
+  var response = json({ ok: true, count: runs.length, runs: runs });
+  response.headers.set("cache-control", "no-store");
+  return response;
+}
+__name(handleGithubRuns, "handleGithubRuns");
 
 
 async function handleAmbient(request, env) {
@@ -2787,6 +2956,10 @@ var worker_default = {
     // on the Worker side; the proxy that already holds it is the only thing called.
     if (url.pathname === "/api/decisions" && request.method === "POST") return handleDecisions(request, env);
     if (url.pathname === "/api/decisions/models" && request.method === "GET") return handleDecisionModels();
+    // A workflow reports its run here; the read side is what a page or a check
+    // asks for. No key travels with it — the payload is the whole record.
+    if (url.pathname === "/api/hooks/github" && request.method === "POST") return handleGithubRun(request, env);
+    if (url.pathname === "/api/hooks/github/runs" && request.method === "GET") return handleGithubRuns(request, url, env);
     if (url.pathname === "/api/ambient" && request.method === "POST") {
       const response = await handleAmbient(request, env);
       response.headers.set("access-control-allow-origin", "*");
