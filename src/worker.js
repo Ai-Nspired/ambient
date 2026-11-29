@@ -1916,6 +1916,25 @@ function runKey(record) {
 }
 __name(runKey, "runKey");
 
+// Two names for the same door: RUNS_TOKEN if a separate one is ever made for
+// workflows, and the operator key — the parent credential already in this
+// deployment — so a run can report without another secret having to exist.
+function runKeys(env) {
+  return [env?.RUNS_TOKEN, env?.OPERATOR_KEY].filter(Boolean).map((value) => String(value));
+}
+__name(runKeys, "runKeys");
+
+function keyGiven(request, env) {
+  var keys = runKeys(env);
+  if (!keys.length) return false;
+  var auth = request.headers.get("authorization") || "";
+  var bearer = auth.slice(0, 7).toLowerCase() === "bearer " ? auth.slice(7).trim() : "";
+  var runs = request.headers.get("x-runs-token") || "";
+  var operator = request.headers.get("x-operator-key") || "";
+  return keys.some((key) => timingSafe(bearer, key) || timingSafe(runs, key) || timingSafe(operator, key));
+}
+__name(keyGiven, "keyGiven");
+
 async function handleGithubRun(request, env) {
   if (!env?.PREFS?.put) return json({ error: { code: "memory_unbound", message: "The store that keeps runs is not bound." } }, 503);
   var raw;
@@ -1928,22 +1947,17 @@ async function handleGithubRun(request, env) {
   if (raw.length > 262144) return json({ error: { code: "body_too_large", message: "One run per request, under 256kb." } }, 413);
 
   var secret = env?.GITHUB_HOOK_SECRET ? String(env.GITHUB_HOOK_SECRET) : "";
-  var token = env?.RUNS_TOKEN ? String(env.RUNS_TOKEN) : "";
-  if (!secret && !token) {
-    return json({ error: { code: "hook_unconfigured", message: "Set GITHUB_HOOK_SECRET for a signed webhook, or RUNS_TOKEN for a workflow step." } }, 503);
+  if (!secret && !runKeys(env).length) {
+    return json({ error: { code: "hook_unconfigured", message: "Set OPERATOR_KEY, or GITHUB_HOOK_SECRET for a signed webhook." } }, 503);
   }
   var allowed = false;
   if (secret) {
     var sent = request.headers.get("x-hub-signature-256") || "";
     if (sent) allowed = timingSafe(sent, "sha256=" + await hmacHex(secret, raw));
   }
-  if (!allowed && token) {
-    var auth = request.headers.get("authorization") || "";
-    var bearer = auth.slice(0, 7).toLowerCase() === "bearer " ? auth.slice(7).trim() : "";
-    allowed = timingSafe(bearer, token) || timingSafe(request.headers.get("x-runs-token") || "", token);
-  }
+  if (!allowed) allowed = keyGiven(request, env);
   if (!allowed) {
-    return json({ error: { code: "unauthorized", message: "Sign the body with GITHUB_HOOK_SECRET, or send the RUNS_TOKEN as a bearer." } }, 401);
+    return json({ error: { code: "unauthorized", message: "Send the operator key in x-operator-key, or sign the body with GITHUB_HOOK_SECRET." } }, 401);
   }
 
   var payload;
@@ -1976,14 +1990,11 @@ async function handleGithubRuns(request, url, env) {
   // The log names private repositories and commit shas, so reading it is not
   // public: it takes the same token the workflow writes with. A page that wants
   // to show runs should read it server-side and not hand this token out.
-  var token = env?.RUNS_TOKEN ? String(env.RUNS_TOKEN) : "";
-  if (!token) {
-    return json({ error: { code: "read_unconfigured", message: "Set RUNS_TOKEN to read the run log." } }, 503);
+  if (!runKeys(env).length) {
+    return json({ error: { code: "read_unconfigured", message: "Set OPERATOR_KEY to read the run log." } }, 503);
   }
-  var auth = request.headers.get("authorization") || "";
-  var bearer = auth.slice(0, 7).toLowerCase() === "bearer " ? auth.slice(7).trim() : "";
-  if (!timingSafe(bearer, token) && !timingSafe(request.headers.get("x-runs-token") || "", token)) {
-    return json({ error: { code: "unauthorized", message: "Send RUNS_TOKEN as a bearer to read the run log." } }, 401);
+  if (!keyGiven(request, env)) {
+    return json({ error: { code: "unauthorized", message: "Send the operator key (x-operator-key or bearer) to read the run log." } }, 401);
   }
   var limit = Math.max(1, Math.min(100, Number(url.searchParams.get("limit")) || 20));
   var listed = await env.PREFS.list({ prefix: RUN_PREFIX, limit: 1000 }).catch(() => null);
@@ -3036,7 +3047,10 @@ var worker_default = {
       return response;
     }
     if (url.pathname === "/lab" && request.method === "GET") {
-      return new Response(LAB, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
+      // There is one bench now, and it sits behind its own door on Pages. Serving a
+      // second copy from here would be a way in that the Page's gate never sees.
+      const to = String(env?.LAB_ORIGIN || "https://lab.ai-n.org").replace(/\/+$/, "");
+      return new Response(null, { status: 302, headers: { location: to + "/", "cache-control": "no-store" } });
     }
     if (url.pathname === "/" && request.method === "GET") {
       return new Response(DIAL, { headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" } });
