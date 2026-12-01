@@ -35,6 +35,15 @@
         "service": "ara",
         "environment": "production"
       },
+      // The survey: bytes in, report out. Bound because a workers.dev Worker may not
+      // fetch another workers.dev hostname (Cloudflare 1042), and because the survey's
+      // own upload route is open to the internet — this is the one road we control.
+      {
+        "name": "BLOX",
+        "type": "service",
+        "service": "blox",
+        "environment": "production"
+      },
       // Mail, bound so a build from this repository cannot drop it.
       {
         "name": "CFMAIL",

@@ -2971,6 +2971,9 @@ var worker_default = {
     // asks for. No key travels with it — the payload is the whole record.
     if (url.pathname === "/api/hooks/github" && request.method === "POST") return handleGithubRun(request, env);
     if (url.pathname === "/api/hooks/github/runs" && request.method === "GET") return handleGithubRuns(request, url, env);
+    // The survey Worker over its binding, one road for every route it answers:
+    // /api/blox/survey is /api/survey on blox, /api/blox/health is /api/health.
+    if (url.pathname === "/api/blox" || url.pathname.startsWith("/api/blox/")) return handleBlox(request, env, url);
     if (url.pathname === "/api/ambient" && request.method === "POST") {
       const response = await handleAmbient(request, env);
       response.headers.set("access-control-allow-origin", "*");
@@ -3062,6 +3065,44 @@ var worker_default = {
     return json({ error: { code: "not_found", message: `${url.pathname} is not a route.` } }, 404);
   }
 };
+async function handleBlox(request, env, url) {
+  const configured = env?.OPERATOR_KEY ? String(env.OPERATOR_KEY) : "";
+  if (!configured) {
+    return json({ error: { code: "operator_key_unset", message: "Set OPERATOR_KEY before the survey can be reached." } }, 403);
+  }
+  if (!timingSafe(request.headers.get("x-operator-key") || "", configured)) {
+    return json({ error: { code: "operator_key_required", message: "Send the operator key in x-operator-key." } }, 403);
+  }
+  const blox = env && env.BLOX && typeof env.BLOX.fetch === "function" ? env.BLOX : null;
+  if (!blox) {
+    return json({ error: { code: "blox_unbound", message: "env.BLOX is not a service binding." } }, 503);
+  }
+
+  const rest = url.pathname.slice("/api/blox".length) || "/";
+  const target = new URL("https://blox/api" + (rest.startsWith("/") ? rest : "/" + rest));
+  for (const [key, value] of url.searchParams) target.searchParams.append(key, value);
+
+  // Method, query string and bytes pass through unchanged: the survey reads its own
+  // formats, and a re-encode here would change the specimen under test.
+  const headers = new Headers();
+  const type = request.headers.get("content-type");
+  if (type) headers.set("content-type", type);
+  const body = request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer();
+
+  let response;
+  try {
+    response = await blox.fetch(new Request(target.toString(), { method: request.method, headers, body }));
+  } catch (error) {
+    return json({ via: "blox", ok: false, error: { code: "blox_unreachable", message: String((error && error.message) || error) } }, 502);
+  }
+
+  // A download keeps the survey's own content type and filename; everything else is JSON.
+  const out = new Response(response.body, { status: response.status, headers: new Headers(response.headers) });
+  out.headers.set("cache-control", "no-store");
+  out.headers.set("x-via", "blox-binding");
+  return out;
+}
+
 export {
   worker_default as default
 };
