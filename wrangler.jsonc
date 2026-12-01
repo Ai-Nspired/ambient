@@ -41,7 +41,7 @@
       {
         "name": "BLOX",
         "type": "service",
-        "service": "blox",
+        "service": "diff",
         "environment": "production"
       },
       // Mail, bound so a build from this repository cannot drop it.
